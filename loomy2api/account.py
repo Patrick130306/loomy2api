@@ -231,6 +231,12 @@ class Account:
     points_used: int = 0
     failures: int = 0
     last_error: str = ""
+    #: 429 rate-limit history for weighted routing.  ``rate_limit_score`` is
+    #: a decaying counter (incremented on 429, decayed by the pool using
+    #: ``rate_limit_score_half_life_minutes``); higher score = lower weight.
+    rate_limit_count: int = 0
+    rate_limit_score: float = 0.0
+    rate_limit_updated_at: int = 0
     source: str = "config"       # config | client
 
     # ------------------------------------------------------------------
@@ -331,6 +337,12 @@ class Account:
                                  or raw.get("cooldown_until") or 0),
             cooldown_reason=str(raw.get("cooldownReason")
                                 or raw.get("cooldown_reason") or "transient"),
+            rate_limit_count=int(raw.get("rateLimitCount")
+                                 or raw.get("rate_limit_count") or 0),
+            rate_limit_score=float(raw.get("rateLimitScore")
+                                   or raw.get("rate_limit_score") or 0.0),
+            rate_limit_updated_at=int(raw.get("rateLimitUpdatedAt")
+                                      or raw.get("rate_limit_updated_at") or 0),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -375,6 +387,11 @@ class Account:
             out["dailyBalance"] = self.daily_balance
         if self.quota_updated_at:
             out["quotaUpdatedAt"] = self.quota_updated_at
+        if self.rate_limit_count or self.rate_limit_score:
+            out["rateLimitCount"] = self.rate_limit_count
+            out["rateLimitScore"] = round(self.rate_limit_score, 3)
+            if self.rate_limit_updated_at:
+                out["rateLimitUpdatedAt"] = self.rate_limit_updated_at
         # Invitation state is cached so the account list can show it without
         # spending a round-trip per account.
         if self.activated is not None:
@@ -493,6 +510,8 @@ class Account:
             "proxy": mask_proxy(self.proxy),
             "identity": self.identity_view(),
             "team": self.team_view(),
+            "rate_limit_count": self.rate_limit_count,
+            "rate_limit_score": round(self.rate_limit_score, 3),
         }
         return out
 

@@ -625,6 +625,7 @@ function renderAccountRows() {
         + (a.permanent ? ' · <span style="color:var(--ok)">永久</span>'
            : (a.password_set_at ? ' · <span style="color:var(--warn)">密码未验证</span>' : ''))
         + (a.activated === true ? ' · 已激活' : (a.activated === false ? ' · 未激活' : ''))
+        + (a.rate_limit_count ? ' · <span style="color:var(--warn)">429×' + a.rate_limit_count + '</span>' : '')
         + '</div></td>'
       + '<td data-label="手机号" class="mono">' + esc(a.loginid_masked || '—') + '</td>'
       + '<td data-label="状态">' + badge(a) + '</td>'

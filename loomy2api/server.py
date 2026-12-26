@@ -20,7 +20,7 @@ from . import constants as C
 from .model_events import is_free
 from . import anthropic as anth
 from .panel import Panel
-from .pool import AccountPool, PoolError
+from .pool import AccountPool, PoolError, RateLimitedError
 from .upstream import (ModelGateway, business_error_status, device_id_header,
                        human_usage, sse_usage)
 
@@ -62,6 +62,28 @@ def _stream_open_budget(payload: Dict[str, Any], cfg) -> float:
     cap = float(cfg.get("stream_open_max_seconds") or 180)
     est_tokens = _estimate_prompt_tokens(payload)
     return min(cap, base + est_tokens / 300.0)
+
+
+def _account_attempts(cfg) -> int:
+    """Total accounts to try for one request (429-aware cap).
+
+    429 rate limits are spread across accounts, so a burst can hit more than
+    ``max_retries + 1`` accounts while others in the pool are still healthy.
+    ``rate_limit_retries`` raises the total cap for 429 attempts; non-429
+    attempts are still bounded by ``max_retries + 1`` (or the per-class
+    limits inside the loop).  Set ``rate_limit_retries`` to 0 to disable the
+    extra 429 allowance.
+    """
+    normal = int(cfg.get("max_retries") or 0) + 1
+    raw = cfg.get("rate_limit_retries")
+    if raw is None or raw == "":
+        rate_cap = 16
+    else:
+        try:
+            rate_cap = int(raw)
+        except (TypeError, ValueError):
+            rate_cap = 16
+    return max(normal, rate_cap) if rate_cap > 0 else normal
 
 
 def _stream_socket(resp, conn=None):
@@ -825,6 +847,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/favicon.ico":
                 return self._error(404, "no favicon")
             return self._error(404, f"未知路径 / unknown path: {self.path}")
+        except RateLimitedError as exc:
+            return self._error(429, str(exc), "rate_limit_error")
         except PoolError as exc:
             return self._error(503, str(exc), "account_pool_error")
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError) as exc:
@@ -856,6 +880,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, f"未知路径 / unknown path: {self.path}")
         except ValueError as exc:
             return self._error(400, str(exc))
+        except RateLimitedError as exc:
+            return self._error(429, str(exc), "rate_limit_error")
         except PoolError as exc:
             return self._error(400, str(exc), "account_pool_error")
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError) as exc:
@@ -1045,6 +1071,14 @@ class Handler(BaseHTTPRequestHandler):
                 pool_rounds -= 1
                 try:
                     acc = gw.pool.acquire(exclude=tried, model=requested)
+                except RateLimitedError as exc:
+                    gw.log(f"[images] {exc}")
+                    status = 429
+                    data = json.dumps({"error": {
+                        "message": str(exc), "type": "rate_limit_error",
+                        "code": 429}}, ensure_ascii=False).encode("utf-8")
+                    headers = {"Content-Type": "application/json"}
+                    break
                 except PoolError as exc:
                     gw.log(f"[images] {exc}")
                     break
@@ -1170,10 +1204,15 @@ class Handler(BaseHTTPRequestHandler):
         tried: list = []
         last: Tuple[int, bytes] = (0, b"")
         pool_error = ""
+        pool_status = 400
         upstream_faults = 0
         fault_limit = int(gw.cfg.get("upstream_fault_retries") or 0)
         queue: list = list(gw.preferred_accounts(model))
-        for attempt in range(int(gw.cfg.get("max_retries") or 0) + 1):
+        normal_limit = int(gw.cfg.get("max_retries") or 0) + 1
+        non_rate_attempts = 0
+        for attempt in range(_account_attempts(gw.cfg)):
+            if non_rate_attempts >= normal_limit:
+                break
             try:
                 acc = self._next_account(gw, model, tried, queue)
             except PoolError as exc:
@@ -1181,8 +1220,9 @@ class Handler(BaseHTTPRequestHandler):
                 # Only a refusal *before any upstream call* is a verdict on
                 # the model; after that, the accounts were simply exhausted
                 # and the real upstream status must survive.
-                if not tried:
+                if not tried or isinstance(exc, RateLimitedError):
                     pool_error = str(exc)
+                    pool_status = getattr(exc, "status", 400)
                 break
             tried.append(acc.name)
             started = time.time()
@@ -1207,6 +1247,8 @@ class Handler(BaseHTTPRequestHandler):
                     if fault in self.ACCOUNT_FAULT:
                         gw.pool.report_failure(
                             acc, fault, data[:200].decode("utf-8", "replace"))
+                    if fault != 429:
+                        non_rate_attempts += 1
                     continue
                 try:
                     obj = json.loads(data.decode("utf-8"))
@@ -1239,12 +1281,15 @@ class Handler(BaseHTTPRequestHandler):
                 gw.log(f"[call] {acc.name} {model} http={status} → 账号问题，换账号重试")
                 gw.pool.report_failure(acc, status,
                                        data[:200].decode("utf-8", "replace"))
+                if status != 429:
+                    non_rate_attempts += 1
             elif status in self.UPSTREAM_FAULT:
                 # upstream hiccup (502/504/500) — do NOT punish the account for
                 # it, but do wait: another account hits the same bad window.
                 # Cap the burst: retrying more accounts only keeps the client
                 # waiting, and it would retry this status itself anyway.
                 upstream_faults += 1
+                non_rate_attempts += 1
                 if upstream_faults > fault_limit:
                     gw.log(f"[call] {acc.name} {model} http={status}"
                            f" → 上游异常已达上限（{upstream_faults} 个账号），"
@@ -1259,6 +1304,7 @@ class Handler(BaseHTTPRequestHandler):
                 # upstream hiccup the account is not to blame for
                 gw.log(f"[call] {acc.name} {model} http={status} → 上游异常，换账号重试"
                        f"（不冷却该账号）")
+                non_rate_attempts += 1
             if status in self.FATAL_REQUEST:            # not an account problem
                 break
         if not last[0] and pool_error:
@@ -1266,7 +1312,10 @@ class Handler(BaseHTTPRequestHandler):
             # That is a request-level verdict (no account is entitled to this
             # model), not an upstream failure — 502 with an empty message told
             # the caller nothing.
-            return self._error(400, pool_error, "account_pool_error")
+            return self._error(
+                pool_status, pool_error,
+                "rate_limit_error" if pool_status == 429
+                else "account_pool_error")
         status, data = last
         if status >= 400:
             self._log_giveup("call", model, status,
@@ -1320,8 +1369,13 @@ class Handler(BaseHTTPRequestHandler):
         fault_limit = int(gw.cfg.get("upstream_fault_retries") or 0)
         last_fault: Optional[Tuple[int, bytes]] = None
         open_budget = _stream_open_budget(req, gw.cfg)
+        normal_limit = int(gw.cfg.get("max_retries") or 0) + 1
+        non_rate_attempts = 0
+        all_rate_limited = True
 
-        for attempt in range(int(gw.cfg.get("max_retries") or 0) + 1):
+        for attempt in range(_account_attempts(gw.cfg)):
+            if non_rate_attempts >= normal_limit:
+                break
             try:
                 acc = self._next_account(gw, model, tried, queue)
             except PoolError as exc:
@@ -1330,8 +1384,9 @@ class Handler(BaseHTTPRequestHandler):
                 # an upstream call has been attempted and failed, the accounts
                 # are merely exhausted, and "no account is entitled to it"
                 # would misattribute an upstream outage to the pool.
-                if pool_error is not None and not tried:
-                    pool_error.append(str(exc))
+                if pool_error is not None and (not tried
+                                               or isinstance(exc, RateLimitedError)):
+                    pool_error.append((str(exc), getattr(exc, "status", 400)))
                 if last_fault is not None:
                     # the pool ran dry while the upstream was flaking: hand the
                     # upstream's own 5xx back (the Anthropic path maps it to
@@ -1352,6 +1407,8 @@ class Handler(BaseHTTPRequestHandler):
                        f" → 换账号重试")
                 conn = resp = None
                 last_fault = (504, str(exc).encode("utf-8", "replace"))
+                non_rate_attempts += 1
+                all_rate_limited = False
                 continue
             if resp.status == 200:
                 # A dead session still answers 200 — with a JSON business
@@ -1372,6 +1429,8 @@ class Handler(BaseHTTPRequestHandler):
                            f"但响应不是 SSE（Content-Type={ctype or '?'}），"
                            f"换账号重试：{data[:160].decode('utf-8', 'replace')}")
                     conn = resp = _ContentRejected(resp.status, data)
+                    non_rate_attempts += 1
+                    all_rate_limited = False
                     continue
                 gw.log(f"[{log_tag}] {acc.name} {model} stream http=200 "
                        f"业务错误 code={fault} → "
@@ -1380,6 +1439,9 @@ class Handler(BaseHTTPRequestHandler):
                 if fault in self.ACCOUNT_FAULT:
                     gw.pool.report_failure(acc, fault,
                                            data[:200].decode("utf-8", "replace"))
+                if fault != 429:
+                    non_rate_attempts += 1
+                    all_rate_limited = False
                 conn = resp = None
                 continue
             data = resp.read()
@@ -1395,6 +1457,9 @@ class Handler(BaseHTTPRequestHandler):
                        f" → 账号问题，换账号重试")
                 gw.pool.report_failure(acc, resp.status,
                                        data[:200].decode("utf-8", "replace"))
+                if resp.status != 429:
+                    non_rate_attempts += 1
+                    all_rate_limited = False
             elif resp.status in self.UPSTREAM_FAULT:
                 # the upstream's own gateway is flaking, and another account
                 # hits the same bad window — pause before retrying, otherwise
@@ -1405,6 +1470,8 @@ class Handler(BaseHTTPRequestHandler):
                 upstream_faults += 1
                 last_fault = (resp.status, data)
                 conn = resp = None
+                non_rate_attempts += 1
+                all_rate_limited = False
                 if upstream_faults > fault_limit:
                     gw.log(f"[{log_tag}] {acc.name} {model} stream "
                            f"http={last_fault[0]} → 上游异常已达上限"
@@ -1419,7 +1486,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 gw.log(f"[{log_tag}] {acc.name} {model} stream http={resp.status}"
                        f" → 上游异常，换账号重试（不冷却该账号）")
+                non_rate_attempts += 1
+                all_rate_limited = False
             conn = resp = None
+        if all_rate_limited and tried:
+            msg = "所有已尝试账号均触发 429 限流，请稍后重试"
+            if pool_error is not None:
+                pool_error.append((msg, 429))
+            return None, None, resp
         return None, None, resp
 
     def _chat_stream(self, req: Dict[str, Any], extra: Dict[str, str]) -> None:
@@ -1464,8 +1538,14 @@ class Handler(BaseHTTPRequestHandler):
                     if pool_error:
                         # The pool refused before anything was sent: tell the
                         # caller which model it cannot serve, not a bare 502.
-                        self._log_giveup("call", model, 400, attempts, pool_error[0])
-                        return self._error(400, pool_error[0], "account_pool_error")
+                        first = pool_error[0]
+                        msg, status = (first if isinstance(first, tuple)
+                                       else (first, 400))
+                        self._log_giveup("call", model, status, attempts, msg)
+                        return self._error(
+                            status, msg,
+                            "rate_limit_error" if status == 429
+                            else "account_pool_error")
                     self._log_giveup("call", model, 502, attempts)
                     return self._error(502, "所有账号都失败了 / all accounts failed",
                                        "upstream_error")
@@ -1706,10 +1786,15 @@ class Handler(BaseHTTPRequestHandler):
         tried: list = []
         last: Tuple[int, bytes] = (0, b"")
         pool_error = ""
+        pool_status = 400
         upstream_faults = 0
         fault_limit = int(gw.cfg.get("upstream_fault_retries") or 0)
         queue: list = list(gw.preferred_accounts(model))
-        for attempt in range(int(gw.cfg.get("max_retries") or 0) + 1):
+        normal_limit = int(gw.cfg.get("max_retries") or 0) + 1
+        non_rate_attempts = 0
+        for attempt in range(_account_attempts(gw.cfg)):
+            if non_rate_attempts >= normal_limit:
+                break
             try:
                 acc = self._next_account(gw, model, tried, queue)
             except PoolError as exc:
@@ -1717,8 +1802,9 @@ class Handler(BaseHTTPRequestHandler):
                 # Only a refusal *before any upstream call* is a verdict on
                 # the model; after that, the accounts were simply exhausted
                 # and the real upstream status must survive.
-                if not tried:
+                if not tried or isinstance(exc, RateLimitedError):
                     pool_error = str(exc)
+                    pool_status = getattr(exc, "status", 400)
                 break
             tried.append(acc.name)
             started = time.time()
@@ -1741,6 +1827,8 @@ class Handler(BaseHTTPRequestHandler):
                     if fault in self.ACCOUNT_FAULT:
                         gw.pool.report_failure(
                             acc, fault, data[:200].decode("utf-8", "replace"))
+                    if fault != 429:
+                        non_rate_attempts += 1
                     continue
                 obj = json.loads(data.decode("utf-8"))
                 gw.note_model_substitution(acc, model, obj.get("model"))
@@ -1767,8 +1855,11 @@ class Handler(BaseHTTPRequestHandler):
                 gw.pool.report_failure(acc, status,
                                        data[:200].decode("utf-8", "replace"))
                 gw.log(f"[messages] {acc.name} {model} http={status} → 账号问题，换账号重试")
+                if status != 429:
+                    non_rate_attempts += 1
             elif status in self.UPSTREAM_FAULT:
                 upstream_faults += 1
+                non_rate_attempts += 1
                 if upstream_faults > fault_limit:
                     gw.log(f"[messages] {acc.name} {model} http={status}"
                            f" → 上游异常已达上限（{upstream_faults} 个账号），"
@@ -1782,10 +1873,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 gw.log(f"[messages] {acc.name} {model} http={status}"
                        f" → 上游异常，换账号重试（不冷却该账号）")
+                non_rate_attempts += 1
             if status in self.FATAL_REQUEST:
                 break
         if not last[0] and pool_error:
-            return self._error(400, pool_error, "account_pool_error")
+            return self._error(
+                pool_status, pool_error,
+                "rate_limit_error" if pool_status == 429
+                else "account_pool_error")
         status, data = last
         if status in self.UPSTREAM_FAULT:
             # Anthropic's own "overloaded" status: SDK clients (Claude Code
@@ -1881,7 +1976,8 @@ class Handler(BaseHTTPRequestHandler):
                         reason = (f"upstream HTTP {resp.status}: "
                                   + data[:300].decode("utf-8", "replace"))
                     elif pool_error:
-                        reason = pool_error[0]
+                        first = pool_error[0]
+                        reason = first[0] if isinstance(first, tuple) else first
                     self._log_giveup("messages-stream", model,
                                      getattr(resp, "status", 0) or 200,
                                      attempts, reason)
@@ -1891,11 +1987,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if resp is None:
                     if pool_error:
-                        self._log_giveup("messages-stream", model, 400, attempts,
-                                         pool_error[0])
-                        return self._json(400, {"type": "error", "error": {
-                            "type": "account_pool_error",
-                            "message": pool_error[0]}})
+                        first = pool_error[0]
+                        msg, status = (first if isinstance(first, tuple)
+                                       else (first, 400))
+                        self._log_giveup("messages-stream", model, status,
+                                         attempts, msg)
+                        return self._json(status, {"type": "error", "error": {
+                            "type": "rate_limit_error" if status == 429
+                                    else "account_pool_error",
+                            "message": msg}})
                     self._log_giveup("messages-stream", model, 502, attempts)
                     return self._json(502, {"type": "error", "error": {
                         "type": "api_error", "message": "all accounts failed"}})

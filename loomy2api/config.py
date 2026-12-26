@@ -99,8 +99,18 @@ DEFAULTS: Dict[str, Any] = {
     "stream_early_flush_min_tokens": 12000,
     "cooldown_seconds": 300,
     #: HTTP 429（上游「模型服务当前繁忙」）的单独冷却时间：只是短暂限流，
-    #: 用 30 秒而不是通用的 5 分钟。
-    "rate_limit_cooldown_seconds": 30,
+    #: 但 30 秒内往往还会继续 429，用 60 秒避免反复撞限流。
+    "rate_limit_cooldown_seconds": 60,
+    #: Total account attempts allowed when failures are 429 rate limits.
+    #: The normal max_retries+1 (5) is too small for a pool of 19 when a
+    #: burst rate-limits several accounts: the request gave up while other
+    #: accounts were still available.  0 disables the extra 429 allowance.
+    "rate_limit_retries": 16,
+    #: Weighted routing penalty: each recent 429 multiplies an account's
+    #: weight by 1 / (1 + score * penalty).  Accounts that hit 429 often are
+    #: naturally avoided, while time decay (half-life below) lets them recover.
+    "rate_limit_weight_penalty": 1.0,
+    "rate_limit_score_half_life_minutes": 60,
     #: 短冷却账号的自愈探测间隔（秒）；0 = 关闭。探测是一次免费的额度读取，
     #: 成功就提前解除冷却，不用等满 cooldown_seconds。
     "cooldown_heal_seconds": 10,

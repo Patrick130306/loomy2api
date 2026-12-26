@@ -36,11 +36,21 @@ from .account import (Account, AccountClient, AccountError, generate_password,
 from .model_events import ModelEventLog, classify, is_free
 from .upstream import ModelGateway, UpstreamError
 
-__all__ = ["AccountPool", "PoolError"]
+__all__ = ["AccountPool", "PoolError", "RateLimitedError"]
 
 
 class PoolError(RuntimeError):
     pass
+
+
+class RateLimitedError(PoolError):
+    """All otherwise-usable accounts are in a 429 rate-limit cooldown.
+
+    Mapped to HTTP 429 by the gateway so clients apply their normal retry
+    semantics instead of seeing a non-retryable 400.
+    """
+
+    status = 429
 
 
 class AccountPool:
@@ -1053,6 +1063,26 @@ class AccountPool:
         """
         return bool(self.cfg.get("auto_set_password", True))
 
+    def _decayed_rate_limit_score(self, acc: Account, now: float) -> float:
+        """Recent 429 score with exponential decay (half-life from config)."""
+        score = float(acc.rate_limit_score or 0.0)
+        if score <= 0.0:
+            return 0.0
+        if not acc.rate_limit_updated_at:
+            return score
+        half_min = float(self.cfg.get("rate_limit_score_half_life_minutes") or 60)
+        if half_min <= 0:
+            return score
+        elapsed = max(0.0, now - float(acc.rate_limit_updated_at))
+        return score * (0.5 ** (elapsed / (half_min * 60.0)))
+
+    def note_rate_limit(self, acc: Account) -> None:
+        """Record one 429 on ``acc`` for weighted routing (decays over time)."""
+        now = time.time()
+        acc.rate_limit_score = self._decayed_rate_limit_score(acc, now) + 1.0
+        acc.rate_limit_updated_at = int(now)
+        acc.rate_limit_count = int(acc.rate_limit_count or 0) + 1
+
     def _ordered(self, candidates: Sequence[Account]) -> List[Account]:
         """Order candidates by the configured strategy (best first)."""
         strategy = str(self.cfg.get("strategy") or "balance").lower()
@@ -1078,13 +1108,26 @@ class AccountPool:
                 -a.last_used), reverse=True)
         if strategy == "weighted":
             # Random, but richer accounts are picked more often: spreads load
-            # without letting a low-balance account run dry early. The mobile
-            # UI has offered this option since the strategy list grew.
-            # Weighted-random permutation (Efraimidis–Spirakis), so a failing
-            # top pick can still fall through to the next account.
+            # without letting a low-balance account run dry early.  Accounts
+            # that recently hit 429 are weighted down too, so bursts of "model
+            # service busy" naturally move traffic to healthy accounts (fewer
+            # account switches = better prefix-cache reuse).
+            # Weighted-random permutation (Efraimidis–Spirakis): pick the
+            # LARGEST keys (`reverse=True`); the previous ascending order
+            # preferred low-weight accounts — exactly backwards.
             import random as _random
+            now = time.time()
+            penalty = max(0.0, float(
+                self.cfg.get("rate_limit_weight_penalty") or 0.0))
+
+            def weight(acc: Account) -> float:
+                available = acc.available if acc.available is not None else 1
+                base = max(1.0, float(available))
+                score = self._decayed_rate_limit_score(acc, now)
+                return base / (1.0 + score * penalty)
+
             return sorted(candidates, key=lambda a: _random.random() **
-                          (1.0 / max(1, a.available if a.available is not None else 1)))
+                          (1.0 / weight(a)), reverse=True)
         # balance
         return sorted(candidates, key=lambda a: (
             a.available if a.available is not None else 10**9,
@@ -1115,25 +1158,34 @@ class AccountPool:
             # account through would answer with a substituted model.
             all_enabled = [a for a in self.accounts
                            if a.enabled and a.name not in exclude
-                           and not (a.in_cooldown and a.cooldown_reason == "quota")
+                           and not (a.in_cooldown
+                                    and a.cooldown_reason in ("quota", "rate_limit"))
                            and self.serves_model(a, model)]
             if all_enabled:
                 candidates = all_enabled
                 self.log("没有健康账号，尝试对现有账号续期/重登")
-            elif requested and requested in self._known_models():
-                # Only now is the pool genuinely unable to serve this id:
-                # healthy AND self-heal candidates have both run out.  Saying
-                # so before trying to re-login turned a recoverable cooldown
-                # into a hard 400.
-                known = self.model_accounts(model)
-                if known:
-                    raise PoolError(
-                        f"没有可用账号能提供模型 {requested}（"
-                        f"{len(known)} 个账号有权限，但都在冷却/余额不足/会话失效）")
-                raise PoolError(
-                    f"账号池里没有账号有模型 {requested} 的权限"
-                    f"（上游可能已回收该权益；用 models 命令核对）")
             else:
+                rate_limited = [a for a in self.accounts
+                                if a.enabled and a.in_cooldown
+                                and a.cooldown_reason == "rate_limit"
+                                and self.serves_model(a, model)]
+                if rate_limited:
+                    raise RateLimitedError(
+                        f"账号池全部处于 429 限流冷却（{len(rate_limited)} 个账号），"
+                        f"请稍后重试")
+                if requested and requested in self._known_models():
+                    # Only now is the pool genuinely unable to serve this id:
+                    # healthy AND self-heal candidates have both run out.  Saying
+                    # so before trying to re-login turned a recoverable cooldown
+                    # into a hard 400.
+                    known = self.model_accounts(model)
+                    if known:
+                        raise PoolError(
+                            f"没有可用账号能提供模型 {requested}（"
+                            f"{len(known)} 个账号有权限，但都在冷却/余额不足/会话失效）")
+                    raise PoolError(
+                        f"账号池里没有账号有模型 {requested} 的权限"
+                        f"（上游可能已回收该权益；用 models 命令核对）")
                 raise PoolError("账号池里没有可用账号（accounts.json 为空或全部禁用）")
 
         last: Optional[Exception] = None
@@ -1220,10 +1272,13 @@ class AccountPool:
             self.save(force=True)
             return
         if status == 429:
-            # 上游「模型服务当前繁忙」多是短时限流：用单独的短冷却（默认 30s），
-            # 配合 10s 自愈探测，很快就能回到池子里。
-            cooldown = float(self.cfg.get("rate_limit_cooldown_seconds") or 30)
+            # 上游「模型服务当前繁忙」是账号级的模型服务限流。  单独的
+            # 冷却原因：额度读取成功不代表模型服务已经恢复，所以自愈线程
+            # 不能因为 quota 读取成功就提前解除它（否则每几秒又撞一次 429）。
+            cooldown = float(self.cfg.get("rate_limit_cooldown_seconds") or 60)
             acc.cooldown(cooldown, acc.last_error)
+            acc.cooldown_reason = "rate_limit"
+            self.note_rate_limit(acc)
             self.log(f"账号 {acc.name} 触发限流 HTTP 429 → 冷却 {cooldown:.0f}s"
                      f"（{acc.last_error}）")
             self.save()
@@ -1673,12 +1728,14 @@ class AccountPool:
         authenticated quota read per short-cooldown account and clears the
         cooldown on success, so a recovered account re-enters routing without
         waiting out the whole window.  Quota cooldowns (until next midnight)
-        are left alone; a rejected session (401) schedules the normal
-        background password relogin when possible.
+        and 429 rate-limit cooldowns are left alone: a free quota read cannot
+        tell whether the model service has stopped throttling the account, and
+        clearing it early just makes the next request hit 429 again.
         """
         targets = [a for a in list(self.accounts)
                    if a.enabled and not a.banned and a.in_cooldown
-                   and a.cooldown_reason != "quota" and a.session]
+                   and a.cooldown_reason not in ("quota", "rate_limit")
+                   and a.session]
         if not targets:
             return 0
 

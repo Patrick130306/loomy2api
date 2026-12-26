@@ -123,6 +123,9 @@ class FakeUpstream:
         #: Sessions the image endpoint rejects with 406 (account lacks the
         #: per-account image entitlement the upstream never publishes).
         self.image_reject_sessions: set = set()
+        #: Sessions whose chat requests answer HTTP 429 (account-level
+        #: ``模型服务当前繁忙`` rate limit).
+        self.rate_limit_sessions: List[str] = []
         #: Session token → scripted SSE events, as
         #: ``[("delta", {...}) | ("sleep", seconds) | ("done", None), ...]``.
         #: Lets a test drive a reasoning-only stream that either keeps making
@@ -289,6 +292,9 @@ class FakeUpstream:
                     return fake._send_json(self, {
                         "code": "100002", "desc": "登录已失效，请重新登录",
                         "data": {}})
+                if (token in fake.rate_limit_sessions
+                        and path.endswith("/chat/completions")):
+                    return fake._reject(self, 429, "模型服务当前繁忙，请稍候")
 
                 if path.endswith("/chat/completions"):
                     model = body.get("model", "fake-model")

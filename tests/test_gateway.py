@@ -41,6 +41,7 @@ def _tiny_png_b64() -> str:
            + chunk(b"IEND", b""))
     return base64.b64encode(png).decode()
 from loomy2api.upstream import business_error_status
+from loomy2api.server import _account_attempts
 from tests.support import FakeUpstream, free_port, make_config, write_accounts
 
 
@@ -333,6 +334,63 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.assertEqual(h["X-Loomy-Request-Purpose"], "chat.message")
         self.assertIn(h["X-Loomy-Device-ID"],
                       {"web-aaaaaaaaaaaaaaaa", "web-bbbbbbbbbbbbbbbb"})
+
+    def test_rate_limit_tries_more_accounts_than_normal_retries(self):
+        """A 429 burst can hit more than max_retries+1 accounts; routing must
+        keep trying other healthy accounts instead of giving up after five."""
+        for i, session in enumerate(("s3", "s4", "s5", "s6"), start=3):
+            self.gateway.pool.add_account(f"acc{i}", session=session)
+        self.upstream.rate_limit_sessions = ["s1", "s2", "s3", "s4", "s5"]
+        status, body, _ = self.post("/v1/messages", {
+            "model": "fake-model", "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["type"], "message")
+        calls = [c for c in self.upstream.calls
+                 if c["path"].endswith("/chat/completions")]
+        self.assertGreaterEqual(len(calls), 6)
+        self.assertEqual(calls[-1]["token"], "s6")
+
+    def test_rate_limit_stream_tries_more_accounts(self):
+        for i, session in enumerate(("s3", "s4", "s5", "s6"), start=3):
+            self.gateway.pool.add_account(f"acc{i}", session=session)
+        self.upstream.rate_limit_sessions = ["s1", "s2", "s3", "s4", "s5"]
+        status, body, _ = self.post("/v1/messages", {
+            "model": "fake-model", "max_tokens": 8, "stream": True,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 200)
+        events = [e for e, _ in self.sse(body)]
+        self.assertIn("message_start", events)
+        self.assertIn("message_stop", events)
+
+    def test_account_attempts_zero_disables_extra_rate_limit_budget(self):
+        self.assertEqual(_account_attempts({"max_retries": 4,
+                                            "rate_limit_retries": 0}), 5)
+        self.assertEqual(_account_attempts({"max_retries": 4,
+                                            "rate_limit_retries": 16}), 16)
+
+    def test_all_accounts_rate_limited_returns_429(self):
+        """When every eligible account is in a rate-limit cooldown the pool
+        must answer 429 (retryable), not a hard 400."""
+        for name in ("a", "b"):
+            acc = self.gateway.pool.get(name)
+            acc.cooldown(60, "busy")
+            acc.cooldown_reason = "rate_limit"
+        status, body, _ = self.post_status("/v1/messages", {
+            "model": "fake-model", "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 429)
+        payload = json.loads(body)
+        self.assertEqual(payload["error"]["type"], "rate_limit_error")
+
+    def test_one_request_exhausting_all_429_accounts_returns_429(self):
+        self.upstream.rate_limit_sessions = ["s1", "s2"]
+        status, body, _ = self.post_status("/v1/messages", {
+            "model": "fake-model", "max_tokens": 8, "stream": True,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 429)
+        payload = json.loads(body)
+        self.assertEqual(payload["error"]["type"], "rate_limit_error")
 
     def test_chat_id_is_stable_per_account(self):
         """ChatId is derived from the account session, so the turns an account

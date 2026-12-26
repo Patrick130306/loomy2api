@@ -69,6 +69,63 @@ class TestPool(unittest.TestCase):
         pool.get("new").last_used = 200
         self.assertEqual(pool.acquire().name, "old")
 
+    def test_weighted_strategy_prefers_richer_account(self):
+        import random
+        self._write([
+            {"name": "poor", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "rich", "session": "s2", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        self.cfg["strategy"] = "weighted"
+        pool = AccountPool(self.cfg)
+        pool.get("poor").available = 100
+        pool.get("rich").available = 10000
+        random.seed(7)
+        picks = [pool.acquire().name for _ in range(60)]
+        self.assertGreater(picks.count("rich"), picks.count("poor") * 3)
+
+    def test_weighted_strategy_demotes_recent_429_account(self):
+        import random
+        self._write([
+            {"name": "healthy", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "busy", "session": "s2", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        self.cfg["strategy"] = "weighted"
+        pool = AccountPool(self.cfg)
+        for name in ("healthy", "busy"):
+            pool.get(name).available = 10000
+        busy = pool.get("busy")
+        busy.rate_limit_score = 10.0
+        busy.rate_limit_updated_at = int(time.time())
+        random.seed(11)
+        picks = [pool.acquire().name for _ in range(80)]
+        self.assertGreater(picks.count("healthy"), picks.count("busy") * 2)
+
+    def test_rate_limit_score_decays_over_time(self):
+        self._write([
+            {"name": "a", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        acc = pool.get("a")
+        now = time.time()
+        acc.rate_limit_score = 8.0
+        acc.rate_limit_updated_at = int(now - 3600)
+        self.assertAlmostEqual(
+            pool._decayed_rate_limit_score(acc, now), 4.0, places=1)
+
+    def test_rate_limit_fields_survive_serialisation(self):
+        self._write([
+            {"name": "a", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        acc = pool.get("a")
+        acc.rate_limit_count = 3
+        acc.rate_limit_score = 2.5
+        acc.rate_limit_updated_at = 123456
+        restored = Account.from_dict(acc.to_dict())
+        self.assertEqual(restored.rate_limit_count, 3)
+        self.assertAlmostEqual(restored.rate_limit_score, 2.5)
+        self.assertEqual(restored.rate_limit_updated_at, 123456)
+
     def test_cooldown_skips_account_and_recovers(self):
         self._write([
             {"name": "a", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
@@ -136,10 +193,13 @@ class TestPool(unittest.TestCase):
         pool = AccountPool(self.cfg)
         acc = pool.get("a")
         pool.report_failure(acc, 429, "rate limited")
-        self.assertEqual(acc.cooldown_reason, "transient")
-        # 429 单独用 30 秒短冷却（通用冷却仍是 300 秒）。
-        self.assertLessEqual(acc.cooldown_until, time.time() + 31)
-        self.assertEqual(pool.acquire().name, "a")
+        self.assertEqual(acc.cooldown_reason, "rate_limit")
+        self.assertEqual(acc.rate_limit_count, 1)
+        self.assertGreater(acc.rate_limit_score, 0.0)
+        # 429 单独用短冷却（默认 60 秒，通用冷却仍是 300 秒）。
+        self.assertLessEqual(acc.cooldown_until, time.time() + 61)
+        with self.assertRaises(PoolError):
+            pool.acquire()
 
     def test_renewal_does_not_clear_quota_cooldown(self):
         acc = Account(name="a", session="s", cooldown_until=time.time() + 5000,
@@ -1710,6 +1770,24 @@ class TestCooldownHealing(unittest.TestCase):
         pool.gateway = G()
         self.assertEqual(pool.heal_cooled_accounts(), 0)
         self.assertTrue(pool.get("a").in_cooldown)
+
+    def test_heal_skips_rate_limit_cooldown(self):
+        """A free quota read cannot tell whether the model service stopped
+        throttling; healing 429 early caused a 429 → heal → 429 loop."""
+        pool = self._pool([{
+            "name": "a", "session": "s1", "expireAt": self.FUTURE,
+            "cooldownUntil": time.time() + 60, "cooldownReason": "rate_limit",
+        }])
+
+        class G:
+            def quota(self, session, proxy=None):
+                raise AssertionError("rate-limited account must not be probed")
+
+        pool.gateway = G()
+        self.assertEqual(pool.heal_cooled_accounts(), 0)
+        acc = pool.get("a")
+        self.assertTrue(acc.in_cooldown)
+        self.assertEqual(acc.cooldown_reason, "rate_limit")
 
     def test_heal_keeps_cooldown_when_read_still_fails(self):
         from loomy2api.upstream import UpstreamError
