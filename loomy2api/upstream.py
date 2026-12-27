@@ -13,7 +13,8 @@ from .httpc import json_body, open_stream, request as http_request
 from . import constants as C
 
 __all__ = ["ModelGateway", "UpstreamError", "build_model_headers",
-           "business_error_status", "device_id_header"]
+           "business_error_status", "device_id_header",
+           "first_user_message_text"]
 
 
 class UpstreamError(RuntimeError):
@@ -175,6 +176,26 @@ def _has_image_part(payload: Dict[str, Any]) -> bool:
     return False
 
 
+def first_user_message_text(payload: Dict[str, Any]) -> str:
+    """Text of the first ``role=="user"`` message (``""`` when absent).
+
+    Used to derive a conversation-stable seed that does not depend on the
+    account, and by :func:`_session_affinity` below.
+    """
+    if not isinstance(payload, dict):
+        return ""
+    for message in payload.get("messages") or []:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return json.dumps(content, ensure_ascii=False)
+        return ""
+    return ""
+
+
 def _session_affinity(session: str, payload: Dict[str, Any]) -> str:
     """A stable ``ses_<id>`` for backend stickiness / prefix cache.
 
@@ -184,17 +205,7 @@ def _session_affinity(session: str, payload: Dict[str, Any]) -> str:
     we seed with the account session plus the first user message — that stays
     identical across the turns of one conversation and differs between them.
     """
-    seed = ""
-    if isinstance(payload, dict):
-        for message in payload.get("messages") or []:
-            if not isinstance(message, dict) or message.get("role") != "user":
-                continue
-            content = message.get("content")
-            if isinstance(content, str):
-                seed = content
-            elif isinstance(content, list):
-                seed = json.dumps(content, ensure_ascii=False)
-            break
+    seed = first_user_message_text(payload)
     h = hashlib.sha256((session + "\x00" + seed).encode("utf-8")).hexdigest()
     return f"ses_{h[:32]}"
 

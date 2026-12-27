@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from . import anthropic as anth
 from .panel import Panel
 from .pool import AccountPool, PoolError, RateLimitedError
 from .upstream import (ModelGateway, business_error_status, device_id_header,
-                       human_usage, sse_usage)
+                       first_user_message_text, human_usage, sse_usage)
 
 __all__ = ["AlreadyRunning", "Gateway", "InstanceLock", "serve"]
 
@@ -84,6 +85,43 @@ def _account_attempts(cfg) -> int:
         except (TypeError, ValueError):
             rate_cap = 16
     return max(normal, rate_cap) if rate_cap > 0 else normal
+
+
+def _session_seed(headers, body) -> str:
+    """Stable, account-independent conversation seed for sticky routing.
+
+    Prefer an explicit identifier the client already carries; only when none
+    exists fall back to the first user message.  The result is hashed to a
+    short bounded token; ``""`` means sticky routing is skipped for this
+    request.  Must be called before ``_chat`` pops ``chat_id`` out of the body.
+    """
+    def token(kind: str, value: str) -> str:
+        return hashlib.sha256(
+            (kind + "\x00" + value).encode("utf-8")).hexdigest()[:32]
+
+    if not isinstance(body, dict):
+        body = {}
+    raw = headers.get("x-session-affinity") if headers is not None else None
+    if raw and str(raw).strip():
+        return "hdr:" + token("hdr", str(raw).strip())
+    chat_id = body.get("chat_id")
+    if chat_id and str(chat_id).strip():
+        return "chat:" + token("chat", str(chat_id).strip())
+    metadata = body.get("metadata")
+    user_id = metadata.get("user_id") if isinstance(metadata, dict) else None
+    if not (user_id and str(user_id).strip()):
+        user_id = body.get("user")
+    if user_id and str(user_id).strip():
+        return "user:" + token("user", str(user_id).strip())
+    text = first_user_message_text(body)
+    if text:
+        # Truncate before normalising: a multimodal first turn can be megabytes
+        # (base64 image parts), and the seed only needs a bounded prefix.
+        prefix = text[:8192]
+        normalized = " ".join(prefix.split())[:4096]
+        if normalized:
+            return "msg:" + token("msg", normalized)
+    return ""
 
 
 def _stream_socket(resp, conn=None):
@@ -1176,6 +1214,7 @@ class Handler(BaseHTTPRequestHandler):
         req = self._read_json()
         model = gw.resolve_model(req.get("model"))
         stream = bool(req.get("stream"))
+        session = _session_seed(self.headers, req)
 
         # an OpenAI-shaped caller (health probes, protocol bridges) sometimes
         # sends no messages at all; the upstream rejects an empty list outright,
@@ -1199,7 +1238,7 @@ class Handler(BaseHTTPRequestHandler):
         req["model"] = model
 
         if stream:
-            return self._chat_stream(req, extra)
+            return self._chat_stream(req, extra, session=session)
 
         tried: list = []
         last: Tuple[int, bytes] = (0, b"")
@@ -1214,7 +1253,7 @@ class Handler(BaseHTTPRequestHandler):
             if non_rate_attempts >= normal_limit:
                 break
             try:
-                acc = self._next_account(gw, model, tried, queue)
+                acc = self._next_account(gw, model, tried, queue, session=session)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 # Only a refusal *before any upstream call* is a verdict on
@@ -1326,25 +1365,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(status or 502, data[:500].decode("utf-8", "replace"),
                                "upstream_error")
 
-    def _next_account(self, gw, model: str, tried: list, queue: list):
+    def _next_account(self, gw, model: str, tried: list, queue: list,
+                  session: str = ""):
         """Pop a preferred account first, else ask the pool.
 
         ``queue`` is the ``Gateway.preferred_accounts`` list for this model
         (e.g. the video whitelist): those accounts answer the request while
         most of the pool returns 404/503 for the same id.
+
+        ``session`` is the conversation seed for sticky account selection.
         """
         while queue:
             acc = queue.pop(0)
             if acc.name in tried or not acc.enabled or acc.in_cooldown:
                 continue
             return acc
-        return gw.pool.acquire(exclude=tried, model=model)
+        return gw.pool.acquire(exclude=tried, model=model, session=session)
 
     def _open_stream(self, req: Dict[str, Any], extra: Optional[Dict[str, str]],
                      *, log_tag: str,
                      exclude: Tuple[str, ...] = (),
                      pool_error: Optional[list] = None,
                      prefer: Tuple[Any, ...] = (),
+                     session: str = "",
                      ) -> Tuple[Optional[Any], Optional[Any], Optional[Any]]:
         """Acquire an account and open a 200 stream, retrying other accounts.
 
@@ -1377,7 +1420,7 @@ class Handler(BaseHTTPRequestHandler):
             if non_rate_attempts >= normal_limit:
                 break
             try:
-                acc = self._next_account(gw, model, tried, queue)
+                acc = self._next_account(gw, model, tried, queue, session=session)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 # Only the *first* attempt says anything about the model: once
@@ -1496,7 +1539,8 @@ class Handler(BaseHTTPRequestHandler):
             return None, None, resp
         return None, None, resp
 
-    def _chat_stream(self, req: Dict[str, Any], extra: Dict[str, str]) -> None:
+    def _chat_stream(self, req: Dict[str, Any], extra: Dict[str, str],
+                  session: str = "") -> None:
         gw = self.gateway
         model = req.get("model")
 
@@ -1526,7 +1570,8 @@ class Handler(BaseHTTPRequestHandler):
             pool_error: list = []
             acc, conn, resp = self._open_stream(
                 body, extra, log_tag="call", exclude=tuple(failed_accounts),
-                pool_error=pool_error, prefer=tuple(gw.preferred_accounts(model)))
+                pool_error=pool_error, prefer=tuple(gw.preferred_accounts(model)),
+                session=session)
             if acc is None:
                 if attempt > 0:
                     # SSE headers already went out on the first attempt; a
@@ -1780,8 +1825,9 @@ class Handler(BaseHTTPRequestHandler):
         payload = anth.anthropic_to_openai(req)
         payload["model"] = gw.resolve_model(payload.get("model"))
         model = payload["model"]
+        session = _session_seed(self.headers, payload)
         if req.get("stream"):
-            return self._messages_stream(payload, model)
+            return self._messages_stream(payload, model, session=session)
 
         tried: list = []
         last: Tuple[int, bytes] = (0, b"")
@@ -1796,7 +1842,7 @@ class Handler(BaseHTTPRequestHandler):
             if non_rate_attempts >= normal_limit:
                 break
             try:
-                acc = self._next_account(gw, model, tried, queue)
+                acc = self._next_account(gw, model, tried, queue, session=session)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 # Only a refusal *before any upstream call* is a verdict on
@@ -1901,7 +1947,8 @@ class Handler(BaseHTTPRequestHandler):
             "error": {"type": "api_error",
                       "message": data[:500].decode("utf-8", "replace")}})
 
-    def _messages_stream(self, payload: Dict[str, Any], model: str) -> None:
+    def _messages_stream(self, payload: Dict[str, Any], model: str,
+                     session: str = "") -> None:
         gw = self.gateway
 
         attempts = int(gw.cfg.get("stream_retries") or 0) + 1
@@ -1957,7 +2004,8 @@ class Handler(BaseHTTPRequestHandler):
             pool_error: list = []
             acc, conn, resp = self._open_stream(
                 body, None, log_tag="messages", exclude=tuple(failed_accounts),
-                pool_error=pool_error, prefer=tuple(gw.preferred_accounts(model)))
+                pool_error=pool_error, prefer=tuple(gw.preferred_accounts(model)),
+                session=session)
             if acc is None:
                 if attempt > 0 or early:
                     # the SSE response is already open; a JSON error appended

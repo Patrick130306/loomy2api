@@ -111,6 +111,13 @@ DEFAULTS: Dict[str, Any] = {
     #: naturally avoided, while time decay (half-life below) lets them recover.
     "rate_limit_weight_penalty": 1.0,
     "rate_limit_score_half_life_minutes": 60,
+    #: 会话粘性：同一会话的连续请求优先复用同一账号，减少换号导致的
+    #: 前缀缓存失效。账号不可用/429/失败时自动回落并迁移绑定。
+    "session_sticky": True,
+    #: 粘性绑定的有效期（秒），过期后重新按策略选号。
+    "session_sticky_ttl_seconds": 3600,
+    #: 内存中最多保留的会话绑定条数，超过时淘汰最久未更新的。
+    "session_sticky_max": 2000,
     #: 短冷却账号的自愈探测间隔（秒）；0 = 关闭。探测是一次免费的额度读取，
     #: 成功就提前解除冷却，不用等满 cooldown_seconds。
     "cooldown_heal_seconds": 10,

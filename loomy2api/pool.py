@@ -64,6 +64,11 @@ class AccountPool:
         self._accounts: List[Account] = []
         self._rr_index = 0
         self._rr_lock = threading.Lock()
+        #: Session stickiness: ``(session seed, model) -> (account, timestamp)``.
+        #: An in-memory routing hint only, guarded by its own lock so slow
+        #: session logins never run while holding it.
+        self._sticky_lock = threading.RLock()
+        self._sticky: Dict[tuple, tuple] = {}
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_save = 0.0
@@ -320,6 +325,8 @@ class AccountPool:
             self._accounts = [a for a in self._accounts if a.name not in wanted]
             removed = before - len(self._accounts)
         if removed:
+            for name in wanted:
+                self._sticky_unbind_account(name)
             self.save(force=True)
         return removed
 
@@ -820,6 +827,7 @@ class AccountPool:
             acc.banned_at = int(time.time())
         acc.last_error = reason or acc.last_error
         if first:
+            self._sticky_unbind_account(acc.name)
             self.log(f"账号 {acc.name} 被上游停用，已标记为封禁并停止使用"
                      f"（{acc.last_error}）")
             self.save(force=True)
@@ -1083,6 +1091,71 @@ class AccountPool:
         acc.rate_limit_updated_at = int(now)
         acc.rate_limit_count = int(acc.rate_limit_count or 0) + 1
 
+    # ---------------------------------------------------- session stickiness
+
+    def _sticky_ttl(self) -> float:
+        raw = self.cfg.get("session_sticky_ttl_seconds")
+        try:
+            ttl = 3600.0 if raw is None or raw == "" else float(raw)
+        except (TypeError, ValueError):
+            ttl = 3600.0
+        return max(0.0, ttl)
+
+    def _sticky_max(self) -> int:
+        raw = self.cfg.get("session_sticky_max")
+        try:
+            cap = 2000 if raw is None or raw == "" else int(raw)
+        except (TypeError, ValueError):
+            cap = 2000
+        return max(1, cap)
+
+    def _sticky_prune(self, now: Optional[float] = None) -> None:
+        """Drop expired bindings and cap the table (caller holds the lock)."""
+        if not self._sticky:
+            return
+        now = time.time() if now is None else now
+        ttl = self._sticky_ttl()
+        expired = [key for key, (_name, updated) in self._sticky.items()
+                   if now - updated > ttl]
+        for key in expired:
+            self._sticky.pop(key, None)
+        cap = self._sticky_max()
+        if len(self._sticky) > cap:
+            oldest = sorted(self._sticky.items(),
+                            key=lambda item: item[1][1])
+            for key, _value in oldest[:len(self._sticky) - cap]:
+                self._sticky.pop(key, None)
+
+    def _sticky_lookup(self, session: str, model: str) -> Optional[str]:
+        if not session:
+            return None
+        key = (session, model or "")
+        with self._sticky_lock:
+            entry = self._sticky.get(key)
+            if entry is None:
+                return None
+            name, updated = entry
+            if time.time() - updated > self._sticky_ttl():
+                self._sticky.pop(key, None)
+                return None
+            return name
+
+    def _sticky_bind(self, session: str, model: str,
+                     account_name: str) -> None:
+        if not session:
+            return
+        now = time.time()
+        with self._sticky_lock:
+            self._sticky[(session, model or "")] = (account_name, now)
+            self._sticky_prune(now)
+
+    def _sticky_unbind_account(self, account_name: str) -> None:
+        with self._sticky_lock:
+            stale = [key for key, (name, _updated) in self._sticky.items()
+                     if name == account_name]
+            for key in stale:
+                self._sticky.pop(key, None)
+
     def _ordered(self, candidates: Sequence[Account]) -> List[Account]:
         """Order candidates by the configured strategy (best first)."""
         strategy = str(self.cfg.get("strategy") or "balance").lower()
@@ -1133,7 +1206,8 @@ class AccountPool:
             a.available if a.available is not None else 10**9,
             -a.last_used), reverse=True)
 
-    def acquire(self, exclude: Sequence[str] = (), model: str = "") -> Account:
+    def acquire(self, exclude: Sequence[str] = (), model: str = "",
+                session: str = "") -> Account:
         """Return the next usable account whose session is guaranteed valid.
 
         A candidate whose renewal fails is skipped and the next one is tried:
@@ -1142,6 +1216,12 @@ class AccountPool:
 
         ``model`` restricts the pool to accounts the upstream told us are
         entitled to it — see :meth:`serves_model` for why that matters.
+
+        ``session`` is an opaque, account-independent conversation seed.  When
+        sticky routing is enabled and a healthy account is already bound to
+        this (session, model), it is promoted ahead of the strategy ordering;
+        any failure falls back to normal selection and rebinds to the account
+        that actually served the request.
         """
         candidates = self.usable(exclude, model=model)
         requested = str(model or "").strip()
@@ -1188,8 +1268,18 @@ class AccountPool:
                         f"（上游可能已回收该权益；用 models 命令核对）")
                 raise PoolError("账号池里没有可用账号（accounts.json 为空或全部禁用）")
 
+        ordered = self._ordered(candidates)
+        sticky = bool(session) and bool(self.cfg.get("session_sticky", True))
+        if sticky:
+            bound = self._sticky_lookup(session, model)
+            if bound:
+                for idx, acc in enumerate(ordered):
+                    if acc.name == bound:
+                        if idx:
+                            ordered.insert(0, ordered.pop(idx))
+                        break
         last: Optional[Exception] = None
-        for acc in self._ordered(candidates):
+        for acc in ordered:
             try:
                 self.ensure_session(acc)
             except (PoolError, AccountError) as exc:
@@ -1200,6 +1290,8 @@ class AccountPool:
                 last = PoolError(f"账号 {acc.name} 活动余额已用尽")
                 continue
             acc.last_used = time.time()
+            if sticky:
+                self._sticky_bind(session, model, acc.name)
             return acc
         raise PoolError(f"没有可用账号：{last}" if last else "没有可用账号")
 
@@ -1253,6 +1345,9 @@ class AccountPool:
                      f"不冷却）：{acc.last_error}")
             self.save()
             return
+        # Everything below is an account-level problem: sessions bound to this
+        # account must move on instead of walking back into the failure.
+        self._sticky_unbind_account(acc.name)
         if status in (401, 403):
             acc.session, acc.expire_at = "", 0
         if status == 402:
@@ -1304,6 +1399,7 @@ class AccountPool:
         """
         acc.failures += 1
         acc.last_error = reason
+        self._sticky_unbind_account(acc.name)
         self.save()
 
     def schedule_recovery(self, acc: Account) -> None:

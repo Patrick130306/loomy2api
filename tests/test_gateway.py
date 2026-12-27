@@ -392,6 +392,69 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         payload = json.loads(body)
         self.assertEqual(payload["error"]["type"], "rate_limit_error")
 
+    def _last_chat_token(self) -> str:
+        calls = [c for c in self.upstream.calls
+                 if c["path"].endswith("/chat/completions")]
+        return calls[-1]["token"] if calls else ""
+
+    def test_session_sticky_reuses_same_account_across_turns(self):
+        """A stable metadata user id keeps a conversation on one account even
+        when the first user message changes every turn."""
+        self.upstream.calls.clear()
+        tokens = []
+        for turn in range(3):
+            self.post("/v1/messages", {
+                "model": "fake-model", "max_tokens": 32,
+                "metadata": {"user_id": "sess-sticky"},
+                "messages": [{"role": "user", "content": f"turn-{turn}"}]})
+            tokens.append(self._last_chat_token())
+        self.assertEqual(len(set(tokens)), 1)
+
+    def test_session_affinity_header_sticks_across_different_messages(self):
+        self.upstream.calls.clear()
+        tokens = []
+        for turn in range(2):
+            self.post("/v1/messages", {
+                "model": "fake-model", "max_tokens": 32,
+                "messages": [{"role": "user", "content": f"x{turn}"}]},
+                headers={"x-session-affinity": "ses_client_one"})
+            tokens.append(self._last_chat_token())
+        self.assertEqual(len(set(tokens)), 1)
+
+    def test_chat_id_seed_is_read_before_being_popped(self):
+        """``chat_id`` is popped into a ChatId header; the sticky seed must be
+        extracted from the body before that pop."""
+        self.upstream.calls.clear()
+        tokens = []
+        for turn in range(2):
+            self.post("/v1/chat/completions", {
+                "model": "fake-model", "chat_id": "conv-42",
+                "messages": [{"role": "user", "content": f"q{turn}"}]})
+            tokens.append(self._last_chat_token())
+        self.assertEqual(len(set(tokens)), 1)
+
+    def test_session_sticky_rebinds_after_rate_limit(self):
+        """A 429 drops the bound account; the next turn sticks to the healthy
+        replacement instead of walking back into the 429 account."""
+        self.upstream.calls.clear()
+        self.upstream.rate_limit_sessions = ["s1"]
+        payload = {
+            "model": "fake-model", "max_tokens": 32,
+            "metadata": {"user_id": "sess-429"},
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        _s, body, _ = self.post("/v1/messages", payload)
+        self.assertEqual(json.loads(body)["type"], "message")
+        calls = [c for c in self.upstream.calls
+                 if c["path"].endswith("/chat/completions")]
+        self.assertEqual(calls[0]["token"], "s1")
+        self.assertEqual(calls[-1]["token"], "s2")
+        before = len(self.upstream.calls)
+        self.post("/v1/messages", payload)
+        new_calls = [c for c in self.upstream.calls[before:]
+                     if c["path"].endswith("/chat/completions")]
+        self.assertEqual([c["token"] for c in new_calls], ["s2"])
+
     def test_chat_id_is_stable_per_account(self):
         """ChatId is derived from the account session, so the turns an account
         serves stay under one attribution id instead of a new conversation per

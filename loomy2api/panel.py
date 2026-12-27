@@ -258,6 +258,10 @@ class Panel:
                 "timeout": self.gw.cfg.get("timeout"),
                 "max_retries": self.gw.cfg.get("max_retries"),
                 "cooldown_seconds": self.gw.cfg.get("cooldown_seconds"),
+                "session_sticky": bool(self.gw.cfg.get("session_sticky", True)),
+                "session_sticky_ttl_seconds": self.gw.cfg.get(
+                    "session_sticky_ttl_seconds"),
+                "session_sticky_max": self.gw.cfg.get("session_sticky_max"),
                 # stream watchdog: seconds without ANY upstream byte before a
                 # stream is aborted (a long reasoning model is not a stall).
                 "stream_progress_stall_seconds": self.gw.cfg.get(
@@ -302,6 +306,7 @@ class Panel:
         editable = {
             "strategy", "default_model", "api_keys", "proxy", "log_requests",
             "timeout", "max_retries", "cooldown_seconds",
+            "session_sticky", "session_sticky_ttl_seconds", "session_sticky_max",
             "stream_progress_stall_seconds", "stream_stall_seconds",
             "session_renew_before_days", "password_set_before_days",
             "quota_refresh_minutes", "sessions_from_client", "identity_mode",
@@ -335,7 +340,7 @@ class Panel:
             changes["api_keys"] = [str(v).strip() for v in (raw or []) if str(v).strip()]
         for flag in ("log_requests", "sessions_from_client", "daily_only",
                      "exclude_downgraded", "auto_repair_password",
-                     "auto_set_password"):
+                     "auto_set_password", "session_sticky"):
             if flag in changes:
                 # ``bool("false")`` is True — a string from the UI or an env
                 # var would silently lock the switch on.
@@ -344,6 +349,7 @@ class Panel:
                     value = value.strip().lower() not in ("", "0", "false", "no", "off")
                 changes[flag] = bool(value)
         for num_key in ("timeout", "max_retries", "cooldown_seconds",
+                        "session_sticky_ttl_seconds", "session_sticky_max",
                         "stream_progress_stall_seconds", "stream_stall_seconds",
                         "session_renew_before_days", "password_set_before_days",
                         "quota_refresh_minutes", "fysms_max_wait"):
@@ -357,6 +363,11 @@ class Panel:
         for guard in ("stream_progress_stall_seconds", "stream_stall_seconds"):
             if guard in changes and changes[guard] < 30:
                 raise PoolError(f"{guard} 至少 30 秒 / must be at least 30s")
+        if ("session_sticky_ttl_seconds" in changes
+                and changes["session_sticky_ttl_seconds"] < 30):
+            raise PoolError("session_sticky_ttl_seconds 至少 30 秒 / must be at least 30s")
+        if "session_sticky_max" in changes and changes["session_sticky_max"] < 1:
+            raise PoolError("session_sticky_max 至少 1 / must be at least 1")
 
         self.gw.cfg.update(changes)
         self._write_config(changes)

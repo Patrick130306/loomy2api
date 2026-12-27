@@ -100,6 +100,100 @@ class TestPool(unittest.TestCase):
         picks = [pool.acquire().name for _ in range(80)]
         self.assertGreater(picks.count("healthy"), picks.count("busy") * 2)
 
+    def test_session_sticky_reuses_bound_account(self):
+        """A bound account is promoted over the strategy rotation."""
+        self._write([
+            {"name": "a", "session": "s1",
+             "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "b", "session": "s2",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        self.cfg["strategy"] = "round_robin"
+        pool = AccountPool(self.cfg)
+        self.assertEqual(
+            [pool.acquire(session="conv").name for _ in range(3)], ["a", "a", "a"])
+
+    def test_session_sticky_disabled_keeps_rotation(self):
+        self._write([
+            {"name": "a", "session": "s1",
+             "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "b", "session": "s2",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        self.cfg["strategy"] = "round_robin"
+        self.cfg["session_sticky"] = False
+        pool = AccountPool(self.cfg)
+        self.assertEqual(
+            [pool.acquire(session="conv").name for _ in range(2)], ["a", "b"])
+
+    def test_session_sticky_skips_cooled_account_and_rebinds(self):
+        self._write([
+            {"name": "a", "session": "s1",
+             "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "b", "session": "s2",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        self.cfg["strategy"] = "round_robin"
+        pool = AccountPool(self.cfg)
+        self.assertEqual(pool.acquire(session="conv").name, "a")
+        pool.get("a").cooldown(300, "test")
+        self.assertEqual(pool.acquire(session="conv").name, "b")
+        self.assertEqual(pool._sticky_lookup("conv", ""), "b")
+        self.assertEqual(pool.acquire(session="conv").name, "b")
+
+    def test_session_sticky_unbinds_on_rate_limit(self):
+        self._write([
+            {"name": "a", "session": "s1",
+             "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "b", "session": "s2",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        self.cfg["strategy"] = "round_robin"
+        pool = AccountPool(self.cfg)
+        self.assertEqual(pool.acquire(session="conv").name, "a")
+        pool.report_failure(pool.get("a"), 429, "模型服务当前繁忙")
+        self.assertIsNone(pool._sticky_lookup("conv", ""))
+        self.assertEqual(pool.acquire(session="conv").name, "b")
+        self.assertEqual(pool._sticky_lookup("conv", ""), "b")
+
+    def test_session_sticky_ttl_expires(self):
+        self._write([
+            {"name": "a", "session": "s1",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        pool.acquire(session="conv")
+        self.assertEqual(pool._sticky_lookup("conv", ""), "a")
+        self.cfg["session_sticky_ttl_seconds"] = 0
+        self.assertIsNone(pool._sticky_lookup("conv", ""))
+
+    def test_session_sticky_capacity_prunes_oldest(self):
+        self._write([
+            {"name": "a", "session": "s1",
+             "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "b", "session": "s2",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        self.cfg["session_sticky_max"] = 1
+        pool._sticky_bind("one", "", "a")
+        pool._sticky_bind("two", "", "b")
+        self.assertIsNone(pool._sticky_lookup("one", ""))
+        self.assertEqual(pool._sticky_lookup("two", ""), "b")
+
+    def test_session_sticky_is_scoped_by_model(self):
+        self._write([
+            {"name": "a", "session": "s1",
+             "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "b", "session": "s2",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        pool._sticky_bind("conv", "m1", "a")
+        pool._sticky_bind("conv", "m2", "b")
+        self.assertEqual(pool._sticky_lookup("conv", "m1"), "a")
+        self.assertEqual(pool._sticky_lookup("conv", "m2"), "b")
+
     def test_rate_limit_score_decays_over_time(self):
         self._write([
             {"name": "a", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
