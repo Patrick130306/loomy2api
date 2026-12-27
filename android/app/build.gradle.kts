@@ -14,8 +14,8 @@ android {
         applicationId = "com.loomy.gw"
         minSdk = 26
         targetSdk = 34
-        versionCode = 41
-        versionName = "2.9.10"
+        versionCode = 42
+        versionName = "2.9.11"
 
         ndk {
             // Chaquopy needs abiFilters; arm64 covers modern phones
