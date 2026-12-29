@@ -20,6 +20,7 @@ from typing import Any, Dict, Optional, Tuple
 from . import constants as C
 from .model_events import is_free
 from . import anthropic as anth
+from . import responses as resp_api
 from .panel import Panel
 from .pool import AccountPool, PoolError, RateLimitedError
 from .upstream import (ModelGateway, business_error_status, device_id_header,
@@ -101,12 +102,16 @@ def _session_seed(headers, body) -> str:
 
     if not isinstance(body, dict):
         body = {}
-    raw = headers.get("x-session-affinity") if headers is not None else None
-    if raw and str(raw).strip():
-        return "hdr:" + token("hdr", str(raw).strip())
+    for header in ("x-session-affinity", "session_id"):
+        raw = headers.get(header) if headers is not None else None
+        if raw and str(raw).strip():
+            return "hdr:" + token("hdr", str(raw).strip())
     chat_id = body.get("chat_id")
     if chat_id and str(chat_id).strip():
         return "chat:" + token("chat", str(chat_id).strip())
+    cache_key = body.get("prompt_cache_key")
+    if cache_key and str(cache_key).strip():
+        return "cache:" + token("cache", str(cache_key).strip())
     metadata = body.get("metadata")
     user_id = metadata.get("user_id") if isinstance(metadata, dict) else None
     if not (user_id and str(user_id).strip()):
@@ -903,6 +908,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/v1/chat/completions":
                 return self._chat()
+            if path == "/v1/responses":
+                return self._responses()
             if path == "/v1/messages":
                 return self._messages()
             if path == "/v1/embeddings":
@@ -1816,6 +1823,399 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
+
+    # ------------------------------------------------------ responses api
+
+    @staticmethod
+    def _responses_sse_objects(block: bytes):
+        """Yield JSON objects (or ``"[DONE]"``) from one upstream SSE block."""
+        payloads = []
+        for line in block.split(b"\n"):
+            stripped = line.strip()
+            if stripped.startswith(b"data:"):
+                payloads.append(stripped[5:].strip())
+        for payload in payloads:
+            if not payload:
+                continue
+            if payload == b"[DONE]":
+                yield "[DONE]"
+                continue
+            try:
+                obj = json.loads(payload.decode("utf-8"))
+            except Exception:                           # noqa: BLE001
+                continue
+            if isinstance(obj, dict):
+                yield obj
+
+    def _responses(self) -> None:
+        gw = self.gateway
+        req = self._read_json()
+        try:
+            chat_payload, meta = resp_api.responses_to_chat(req)
+        except resp_api.UnsupportedContentError as exc:
+            return self._error(400, str(exc), "invalid_request_error")
+        model = gw.resolve_model(chat_payload.get("model"))
+        chat_payload["model"] = model
+        session = _session_seed(self.headers, req)
+
+        if req.get("stream"):
+            return self._responses_stream(chat_payload, meta, model, session=session)
+
+        tried: list = []
+        last: Tuple[int, bytes] = (0, b"")
+        pool_error = ""
+        pool_status = 400
+        upstream_faults = 0
+        fault_limit = int(gw.cfg.get("upstream_fault_retries") or 0)
+        queue: list = list(gw.preferred_accounts(model))
+        normal_limit = int(gw.cfg.get("max_retries") or 0) + 1
+        non_rate_attempts = 0
+        for attempt in range(_account_attempts(gw.cfg)):
+            if non_rate_attempts >= normal_limit:
+                break
+            try:
+                acc = self._next_account(gw, model, tried, queue, session=session)
+            except PoolError as exc:
+                gw.log(f"[warn] {exc}")
+                if not tried or isinstance(exc, RateLimitedError):
+                    pool_error = str(exc)
+                    pool_status = getattr(exc, "status", 400)
+                break
+            tried.append(acc.name)
+            started = time.time()
+            status, _hdrs, data = gw.models_client.call(
+                acc.session, "chat/completions", chat_payload,
+                device_id_header(acc.identity), proxy=acc.proxy)
+            if status == 200:
+                fault = business_error_status(data)
+                if fault is not None:
+                    gw.record_call(account=acc.name, loginid=acc.loginid,
+                                   model=model, status=fault,
+                                   seconds=time.time() - started,
+                                   kind="responses", stream=False,
+                                   error=data[:300].decode("utf-8", "replace"))
+                    gw.log(f"[responses] {acc.name} {model} http=200 业务错误 "
+                           f"code={fault} → "
+                           f"{'session 失效，换账号并后台重登' if fault == 401 else '上游异常，换账号重试'}"
+                           f"：{data[:160].decode('utf-8', 'replace')}")
+                    last = (fault, data)
+                    if fault in self.ACCOUNT_FAULT:
+                        gw.pool.report_failure(
+                            acc, fault, data[:200].decode("utf-8", "replace"))
+                    if fault != 429:
+                        non_rate_attempts += 1
+                    continue
+                try:
+                    obj = json.loads(data.decode("utf-8"))
+                except Exception:                       # noqa: BLE001
+                    obj = None
+                if not isinstance(obj, dict) or not obj.get("choices"):
+                    last = (502, data)
+                    non_rate_attempts += 1
+                    gw.log(f"[responses] {acc.name} {model} http=200 "
+                           f"但响应不是 completion，换账号重试")
+                    continue
+                usage = obj.get("usage") or {}
+                gw.pool.report_success(acc, usage)
+                elapsed = time.time() - started
+                gw.note_model_substitution(acc, model, obj.get("model"))
+                gw.record_call(account=acc.name, loginid=acc.loginid, model=model,
+                               status=200, seconds=elapsed, usage=usage,
+                               kind="responses", stream=False)
+                gw.log(f"[responses] {acc.name} {model} {elapsed:.1f}s "
+                       f"http=200 {human_usage(usage)}")
+                return self._json(200, resp_api.chat_to_response(obj, model, meta))
+            last = (status, data)
+            gw.record_call(account=acc.name, loginid=acc.loginid, model=model,
+                           status=status, seconds=time.time() - started,
+                           kind="responses", stream=False,
+                           error=data[:300].decode("utf-8", "replace"))
+            if self._content_fault(status, data):
+                gw.log(f"[responses] {acc.name} {model} http={status} → 内容审核拒绝"
+                       f"（账号无问题，不冷却、不换账号）："
+                       f"{data[:200].decode('utf-8', 'replace')}")
+                break
+            if status in self.ACCOUNT_FAULT:
+                gw.log(f"[responses] {acc.name} {model} http={status} → 账号问题，换账号重试")
+                gw.pool.report_failure(acc, status,
+                                       data[:200].decode("utf-8", "replace"))
+                if status != 429:
+                    non_rate_attempts += 1
+            elif status in self.UPSTREAM_FAULT:
+                upstream_faults += 1
+                non_rate_attempts += 1
+                if upstream_faults > fault_limit:
+                    gw.log(f"[responses] {acc.name} {model} http={status}"
+                           f" → 上游异常已达上限（{upstream_faults} 个账号），"
+                           f"快速返回给客户端重试")
+                    break
+                delay = self._upstream_backoff(attempt)
+                gw.log(f"[responses] {acc.name} {model} http={status}"
+                       f" → 上游异常，等 {delay:.1f}s 后重试（不冷却该账号）")
+                self._sleep_backoff(delay)
+                continue
+            else:
+                gw.log(f"[responses] {acc.name} {model} http={status} → 上游异常，换账号重试"
+                       f"（不冷却该账号）")
+                non_rate_attempts += 1
+            if status in self.FATAL_REQUEST:
+                break
+        if not last[0] and pool_error:
+            return self._error(
+                pool_status, pool_error,
+                "rate_limit_error" if pool_status == 429
+                else "account_pool_error")
+        status, data = last
+        if status >= 400:
+            self._log_giveup("responses", model, status,
+                             len(tried), data[:160].decode("utf-8", "replace"))
+        try:
+            return self._json(status or 502, json.loads(data.decode("utf-8")))
+        except Exception:                               # noqa: BLE001
+            return self._error(status or 502, data[:500].decode("utf-8", "replace"),
+                               "upstream_error")
+
+    def _responses_stream(self, req: Dict[str, Any], meta: Dict[str, Any],
+                          model: str, session: str = "") -> None:
+        gw = self.gateway
+        attempts = int(gw.cfg.get("stream_retries") or 0) + 1
+        progress_seconds = float(
+            gw.cfg.get("stream_progress_stall_seconds")
+            or gw.cfg.get("stream_stall_seconds") or 600)
+        disable_thinking = False
+        failed_accounts: list = []
+        headers_sent = False
+
+        def send_headers() -> bool:
+            nonlocal headers_sent
+            if headers_sent:
+                return True
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
+            headers_sent = True
+            return True
+
+        def emit(events) -> bool:
+            try:
+                for event, data in events:
+                    self.wfile.write(
+                        f"event: {event}\n"
+                        f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+                        .encode("utf-8"))
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
+
+        for attempt in range(attempts):
+            body = dict(req)
+            if disable_thinking:
+                body["enable_thinking"] = False
+                body["chat_template_kwargs"] = {"enable_thinking": False}
+
+            pool_error: list = []
+            acc, conn, resp = self._open_stream(
+                body, None, log_tag="responses", exclude=tuple(failed_accounts),
+                pool_error=pool_error, prefer=tuple(gw.preferred_accounts(model)),
+                session=session)
+            if acc is None:
+                if headers_sent:
+                    tr = resp_api.ResponseStreamTranslator(model, meta)
+                    emit(tr.failed("所有账号都失败了 / all accounts failed"))
+                    self._log_giveup("responses-stream", model, 200, attempts)
+                    return
+                if resp is None:
+                    if pool_error:
+                        first = pool_error[0]
+                        msg, status = (first if isinstance(first, tuple)
+                                       else (first, 400))
+                        self._log_giveup("responses-stream", model, status,
+                                         attempts, msg)
+                        return self._error(
+                            status, msg,
+                            "rate_limit_error" if status == 429
+                            else "account_pool_error")
+                    self._log_giveup("responses-stream", model, 502, attempts)
+                    return self._error(502, "所有账号都失败了 / all accounts failed",
+                                       "upstream_error")
+                data = resp.read()
+                resp.close() if hasattr(resp, "close") else None
+                self._log_giveup("responses-stream", model, resp.status, attempts,
+                                 data[:160].decode("utf-8", "replace"))
+                try:
+                    return self._json(resp.status, json.loads(data.decode("utf-8")))
+                except Exception:                       # noqa: BLE001
+                    return self._error(resp.status,
+                                       data[:500].decode("utf-8", "replace"),
+                                       "upstream_error")
+
+            if not send_headers():
+                try:
+                    conn.close()
+                except Exception:                       # noqa: BLE001
+                    pass
+                return
+
+            translator = resp_api.ResponseStreamTranslator(model, meta)
+            started = time.time()
+            saw_content = False
+            saw_events = False
+            saw_done = False
+            finished = False
+            stalled: Optional[StreamStalled] = None
+            last_progress = time.time()
+            buffer = b""
+
+            def handle_block(block: bytes) -> None:
+                nonlocal saw_content, saw_events, saw_done, finished
+                for obj in self._responses_sse_objects(block):
+                    if obj == "[DONE]":
+                        saw_done = True
+                        continue
+                    choices = obj.get("choices") or []
+                    has_payload = False
+                    for choice in choices:
+                        if choice.get("finish_reason"):
+                            finished = True
+                        delta = choice.get("delta") or {}
+                        if (delta.get("content") or delta.get("reasoning_content")
+                                or delta.get("reasoning")
+                                or delta.get("reasoning_details")
+                                or delta.get("tool_calls")
+                                or choice.get("finish_reason")):
+                            has_payload = True
+                    # Role-only / empty deltas carry nothing for the client;
+                    # skipping them keeps the retry window open and delays
+                    # ``response.created`` until there is real output.
+                    if not has_payload and not obj.get("usage"):
+                        continue
+                    events = list(translator.feed(obj))
+                    if events:
+                        if not emit(events):
+                            raise ConnectionResetError("client disconnected")
+                        saw_events = True
+                        for event, _data in events:
+                            if event in ("response.output_text.delta",
+                                         "response.reasoning_summary_text.delta",
+                                         "response.output_item.added"):
+                                saw_content = True
+
+            try:
+                while True:
+                    chunk = self._read_chunk(conn, resp, progress_seconds,
+                                             last_progress=last_progress)
+                    if not chunk:
+                        break
+                    last_progress = time.time()
+                    buffer += chunk
+                    while b"\n\n" in buffer:
+                        block, buffer = buffer.split(b"\n\n", 1)
+                        handle_block(block)
+                        if translator.failed_terminal:
+                            break
+                    if translator.failed_terminal:
+                        break
+                if buffer.strip() and not translator.failed_terminal:
+                    handle_block(buffer)
+            except StreamStalled as exc:
+                stalled = exc
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                gw.log(f"[responses] {acc.name} {model} 客户端断开或读流异常：{exc}")
+                try:
+                    conn.close()
+                except Exception:                       # noqa: BLE001
+                    pass
+                return
+            finally:
+                try:
+                    conn.close()
+                except Exception:                       # noqa: BLE001
+                    pass
+
+            def finish_failed_tool() -> None:
+                elapsed = time.time() - started
+                reason = translator.failure_message or "工具参数无效"
+                if saw_content:
+                    gw.pool.report_success(acc, translator.usage)
+                else:
+                    gw.pool.report_no_output(acc, reason)
+                gw.note_model_substitution(acc, model, translator.served_model)
+                gw.record_call(account=acc.name, loginid=acc.loginid, model=model,
+                               status=200 if saw_content else 502, seconds=elapsed,
+                               usage=translator.usage, kind="responses", stream=True,
+                               error=reason)
+                gw.log(f"[responses] {acc.name} {model} {elapsed:.1f}s "
+                       f"http={'200' if saw_content else '502'} "
+                       f"工具参数无效 → response.failed：{reason}")
+
+            if translator.failed_terminal:
+                finish_failed_tool()
+                return
+
+            can_retry = attempt + 1 < attempts and not saw_events
+            if can_retry and stalled is not None:
+                disable_thinking = True
+                failed_accounts.append(acc.name)
+                gw.log(f"[responses] {acc.name} {model} 流卡住（{stalled.kind} "
+                       f"{stalled.seconds:.0f}s）且未输出内容 → 第 {attempt + 2} 次重试"
+                       f"（换账号）")
+                buffer = b""
+                continue
+            if can_retry and not saw_done and not finished:
+                failed_accounts.append(acc.name)
+                gw.pool.report_no_output(acc, "上游流无输出即结束")
+                gw.log(f"[responses] {acc.name} {model} 上游流无输出即结束 "
+                       f"→ 第 {attempt + 2} 次重试（换账号）")
+                buffer = b""
+                continue
+
+            elapsed = time.time() - started
+            if finished or saw_done:
+                if not emit(translator.finish()):
+                    return
+                if translator.failed_terminal:
+                    finish_failed_tool()
+                    return
+                if saw_content:
+                    gw.pool.report_success(acc, translator.usage)
+                else:
+                    gw.pool.report_no_output(acc, "上游流无输出即结束")
+                gw.note_model_substitution(acc, model, translator.served_model)
+                gw.record_call(account=acc.name, loginid=acc.loginid, model=model,
+                               status=200 if saw_content else 502, seconds=elapsed,
+                               usage=translator.usage, kind="responses", stream=True)
+                gw.log(f"[responses] {acc.name} {model} {elapsed:.1f}s "
+                       f"http={'200' if saw_content else '502'} "
+                       f"{human_usage(translator.usage)} stream"
+                       + (f" attempt={attempt + 1}" if attempt else ""))
+                return
+
+            reason = (f"流中断（{stalled.kind}）" if stalled
+                      else "上游未发送结束事件")
+            gw.log(f"[responses] {acc.name} {model} {reason}"
+                   f"{'，已输出部分内容' if saw_content else ''} → 发送 response.failed")
+            if not emit(translator.failed(reason)):
+                return
+            if saw_content:
+                gw.pool.report_success(acc, translator.usage)
+            else:
+                gw.pool.report_no_output(acc, reason)
+            gw.record_call(account=acc.name, loginid=acc.loginid, model=model,
+                           status=200 if saw_content else 502, seconds=elapsed,
+                           usage=translator.usage, kind="responses", stream=True,
+                           error=reason)
+            return
 
     # -------------------------------------------------- anthropic messages
 

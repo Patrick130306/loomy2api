@@ -144,6 +144,11 @@ class FakeUpstream:
         #: because the gateway keys off those fields to tell "the payload was
         #: rejected" apart from "the credentials were rejected".
         self.content_reject: List[str] = []
+        #: Optional non-stream Chat Completion payload override (lets tests
+        #: exercise tool-call / reasoning response translation).
+        self.nonstream_response: Optional[Dict[str, Any]] = None
+        #: Optional ``callable(handler, model, body)`` for dynamic streams.
+        self.dynamic_stream: Optional[Any] = None
         self.calls: List[Dict[str, Any]] = []
         self.models_payload = {
             "object": "list",
@@ -311,12 +316,18 @@ class FakeUpstream:
                                 fake._flaky_seen[needle] = seen + 1
                                 return fake._reject(self, status, "upstream flaked")
                     if body.get("stream"):
+                        if fake.dynamic_stream is not None:
+                            return fake.dynamic_stream(self, model, body)
                         if token in fake.empty_stream_sessions:
                             return self._empty_stream()
                         if token in fake.scripted_streams:
                             return self._scripted_stream(model,
                                                          fake.scripted_streams[token])
                         return self._stream(model)
+                    if fake.nonstream_response is not None:
+                        payload = dict(fake.nonstream_response)
+                        payload.setdefault("model", model)
+                        return fake._send_json(self, payload)
                     return fake._send_json(self, {
                         "id": "chatcmpl-fake", "object": "chat.completion",
                         "model": model,
