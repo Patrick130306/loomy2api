@@ -257,6 +257,16 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.gateway.note_model_substitution(acc, "GLM-5.3-Flash", "fake-model")
         self.assertEqual(acc.models, ("fake-model",))
 
+    def test_image_route_substitution_keeps_the_model(self):
+        """A ``kb.vision`` turn is answered by qwen3.8-flash by design; that
+        mismatch is routing, not a lost entitlement, and must not drop the
+        requested model from the account catalogue."""
+        acc = self.gateway.pool.get("a")
+        acc.models = ("fake-model", "GLM-5.3-Flash")
+        self.gateway.note_model_substitution(
+            acc, "GLM-5.3-Flash", "qwen3.8-flash", image_route=True)
+        self.assertEqual(acc.models, ("fake-model", "GLM-5.3-Flash"))
+
     def test_missing_model_falls_back_to_default(self):
         _s, body, _ = self.post("/v1/chat/completions", {
             "messages": [{"role": "user", "content": "x"}]})
@@ -487,6 +497,41 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.assertEqual(call["headers"]["X-Loomy-Request-Purpose"], "kb.vision")
         parts = call["body"]["messages"][-1]["content"]
         self.assertTrue(any(p.get("type") == "image_url" for p in parts))
+
+    def test_history_image_does_not_force_kb_vision(self):
+        """Only the current turn decides ``kb.vision``: an earlier image kept
+        in a long agent thread must not route later text-only turns through
+        the upstream's vision pipeline (served by qwen3.8-flash)."""
+        self.post("/v1/chat/completions", {
+            "model": "fake-model",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "image_url",
+                     "image_url": {"url": "data:image/png;base64,"
+                                          + _tiny_png_b64()}},
+                    {"type": "text", "text": "what color?"}]},
+                {"role": "assistant", "content": "red"},
+                {"role": "user", "content": "continue"},
+            ]})
+        call = [c for c in self.upstream.calls
+                if c["path"].endswith("/chat/completions")][-1]
+        self.assertEqual(call["headers"]["X-Loomy-Request-Purpose"], "chat.message")
+
+    def test_current_turn_image_after_history_uses_kb_vision(self):
+        self.post("/v1/chat/completions", {
+            "model": "fake-model",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": [
+                    {"type": "image_url",
+                     "image_url": {"url": "data:image/png;base64,"
+                                          + _tiny_png_b64()}},
+                    {"type": "text", "text": "what is this?"}]},
+            ]})
+        call = [c for c in self.upstream.calls
+                if c["path"].endswith("/chat/completions")][-1]
+        self.assertEqual(call["headers"]["X-Loomy-Request-Purpose"], "kb.vision")
 
     def test_text_request_uses_chat_message_purpose(self):
         self.post("/v1/messages", {

@@ -23,8 +23,9 @@ from . import anthropic as anth
 from . import responses as resp_api
 from .panel import Panel
 from .pool import AccountPool, PoolError, RateLimitedError
-from .upstream import (ModelGateway, business_error_status, device_id_header,
-                       first_user_message_text, human_usage, sse_usage)
+from .upstream import (ModelGateway, _has_image_part, business_error_status,
+                       device_id_header, first_user_message_text, human_usage,
+                       sse_usage)
 
 __all__ = ["AlreadyRunning", "Gateway", "InstanceLock", "serve"]
 
@@ -370,7 +371,8 @@ class Gateway:
             return self.video_accounts()
         return []
 
-    def note_model_substitution(self, acc, requested: str, served: str) -> None:
+    def note_model_substitution(self, acc, requested: str, served: str,
+                                *, image_route: bool = False) -> None:
         """Handle the upstream answering a different model than was asked.
 
         Its ``/models`` list is per account and it *substitutes* the default
@@ -378,6 +380,12 @@ class Gateway:
         that as proof this account's cached catalogue is stale: drop the id so
         routing stops sending it here, and leave a log line — otherwise the
         degradation is invisible from the outside.
+
+        ``image_route`` marks a request whose current turn carried an inline
+        image: the gateway declares those ``kb.vision`` and the upstream answers
+        through its vision pipeline (``qwen3.8-flash`` / 资料库图片识别).  That
+        substitution is routing, not a lost entitlement — dropping the model
+        here would break every later turn of the same conversation.
         """
         served = str(served or "")
         if not served or not requested or served == requested:
@@ -386,6 +394,10 @@ class Gateway:
             # The free tier is renamed/split constantly (``spark-x2.6`` →
             # ``spark-x2.6-low``).  Recording those as downgrades would fill
             # the history with noise and bury the real signal.
+            return
+        if image_route:
+            self.log(f"[warn] {acc.name} 请求 {requested} 的当前轮带图片，"
+                     f"由 {served} 视觉通道代答（kb.vision 路由，不视为降级）")
             return
         with acc.models_lock:
             if acc.models is None or requested not in acc.models:
@@ -1303,7 +1315,11 @@ class Handler(BaseHTTPRequestHandler):
                 usage = (obj or {}).get("usage") or {}
                 gw.pool.report_success(acc, usage)
                 elapsed = time.time() - started
-                gw.note_model_substitution(acc, model, (obj or {}).get("model"))
+                image_route = (_has_image_part(req)
+                               and extra.get("X-Loomy-Request-Purpose")
+                               in (None, "", "kb.vision"))
+                gw.note_model_substitution(acc, model, (obj or {}).get("model"),
+                                           image_route=image_route)
                 gw.record_call(account=acc.name, loginid=acc.loginid, model=model,
                                status=200, seconds=elapsed, usage=usage,
                                kind="chat", stream=False)
@@ -1918,7 +1934,9 @@ class Handler(BaseHTTPRequestHandler):
                 usage = obj.get("usage") or {}
                 gw.pool.report_success(acc, usage)
                 elapsed = time.time() - started
-                gw.note_model_substitution(acc, model, obj.get("model"))
+                gw.note_model_substitution(
+                    acc, model, obj.get("model"),
+                    image_route=_has_image_part(chat_payload))
                 gw.record_call(account=acc.name, loginid=acc.loginid, model=model,
                                status=200, seconds=elapsed, usage=usage,
                                kind="responses", stream=False)
@@ -2150,7 +2168,9 @@ class Handler(BaseHTTPRequestHandler):
                     gw.pool.report_success(acc, translator.usage)
                 else:
                     gw.pool.report_no_output(acc, reason)
-                gw.note_model_substitution(acc, model, translator.served_model)
+                gw.note_model_substitution(
+                    acc, model, translator.served_model,
+                    image_route=_has_image_part(req))
                 gw.record_call(account=acc.name, loginid=acc.loginid, model=model,
                                status=200 if saw_content else 502, seconds=elapsed,
                                usage=translator.usage, kind="responses", stream=True,
@@ -2191,7 +2211,9 @@ class Handler(BaseHTTPRequestHandler):
                     gw.pool.report_success(acc, translator.usage)
                 else:
                     gw.pool.report_no_output(acc, "上游流无输出即结束")
-                gw.note_model_substitution(acc, model, translator.served_model)
+                gw.note_model_substitution(
+                    acc, model, translator.served_model,
+                    image_route=_has_image_part(req))
                 gw.record_call(account=acc.name, loginid=acc.loginid, model=model,
                                status=200 if saw_content else 502, seconds=elapsed,
                                usage=translator.usage, kind="responses", stream=True)
@@ -2277,7 +2299,9 @@ class Handler(BaseHTTPRequestHandler):
                         non_rate_attempts += 1
                     continue
                 obj = json.loads(data.decode("utf-8"))
-                gw.note_model_substitution(acc, model, obj.get("model"))
+                gw.note_model_substitution(
+                    acc, model, obj.get("model"),
+                    image_route=_has_image_part(payload))
                 usage = obj.get("usage") or {}
                 gw.pool.report_success(acc, usage)
                 elapsed = time.time() - started

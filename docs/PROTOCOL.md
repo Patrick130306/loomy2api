@@ -74,8 +74,14 @@ on `DeepSeek-V4.1-Flash` with one inline PNG:
 | `chat.message` | 504 Gateway Time-out after 150 s (or a blind answer, `input_tokens` 65) |
 | `kb.vision` | **200 in 2.2 s, image read correctly** (served by `qwen3.8-flash`) |
 
-So any request body that carries an inline image must be declared `kb.vision`.
-The gateway does this automatically in `upstream._chat_headers`.
+So a request whose **current turn** carries an inline image must be declared
+`kb.vision`; images that only appear earlier in the history do not count,
+otherwise every later text-only turn of a long thread would be answered by
+`qwen3.8-flash` instead of the requested model. The gateway does this in
+`upstream._chat_headers` via `_has_image_part` (messages after the last
+`assistant` message). A `served != requested` mismatch on such an image turn
+is expected routing, not a lost entitlement, so `note_model_substitution` logs
+it without dropping the requested model from the account catalogue.
 
 A second chat path, the official client's **opencode** build, sends
 `x-session-affinity: ses_<id>` instead of the attribution headers above; it

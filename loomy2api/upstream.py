@@ -162,10 +162,24 @@ def _chat_id_for(session: str) -> str:
 
 
 def _has_image_part(payload: Dict[str, Any]) -> bool:
-    """True when any message carries an inline image part."""
+    """True when the *current turn* carries an inline image part.
+
+    Only messages after the last ``assistant`` message are inspected: a long
+    agent thread keeps earlier images in its history, and declaring
+    ``kb.vision`` for those would route every later text-only turn through the
+    upstream's image-recognition pipeline (answered by ``qwen3.8-flash``
+    instead of the requested model, billed as 资料库图片识别).
+    """
     if not isinstance(payload, dict):
         return False
-    for message in payload.get("messages") or []:
+    messages = payload.get("messages") or []
+    start = 0
+    for idx in range(len(messages) - 1, -1, -1):
+        message = messages[idx]
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            start = idx + 1
+            break
+    for message in messages[start:]:
         if not isinstance(message, dict):
             continue
         content = message.get("content")
@@ -297,9 +311,9 @@ class ModelGateway:
         magpie-loomy-auth 0.1.28).  The *purpose* is also what routes the turn:
         an inline image sent as ``chat.message`` is stalled or answered blind,
         while ``kb.vision`` serves it in ~2 s (measured 2026-11-25), so a
-        request carrying an image must be declared as vision.  The
-        ``x-session-affinity`` header comes from the opencode chat path and
-        decides backend stickiness / prefix-cache reuse.
+        request whose *current turn* carries an image must be declared as
+        vision.  The ``x-session-affinity`` header comes from the opencode chat
+        path and decides backend stickiness / prefix-cache reuse.
 
         A caller-supplied value always wins, so the OpenAI path can forward its
         own ids and purpose.

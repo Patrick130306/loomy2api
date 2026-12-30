@@ -988,6 +988,26 @@ class ResponsesGatewayTest(_Harness, unittest.TestCase):
         parts = call["body"]["messages"][-1]["content"]
         self.assertTrue(any(p.get("type") == "image_url" for p in parts))
 
+    def test_history_image_does_not_use_kb_vision_purpose(self):
+        data_url = "data:image/png;base64," + _tiny_png_b64()
+        status, _body, _ = self.post("/v1/responses", {
+            "model": "fake-model",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "what color?"},
+                    {"type": "input_image", "image_url": data_url}]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "red"}]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "continue"}]},
+            ],
+            "stream": True,
+        })
+        self.assertEqual(status, 200)
+        call = [c for c in self.upstream.calls
+                if c["path"].endswith("/chat/completions")][-1]
+        self.assertEqual(call["headers"]["X-Loomy-Request-Purpose"], "chat.message")
+
 
 class ResponsesResponsePortedTest(unittest.TestCase):
     """Scenarios ported from CLIProxyAPI's Responses response translator tests."""
@@ -1803,6 +1823,35 @@ class ResponsesAuditRegressionTest(unittest.TestCase):
 
 
 class ResponsesAuditGatewayTest(_Harness, unittest.TestCase):
+    def test_stream_image_route_substitution_keeps_model(self):
+        """A kb.vision turn served by qwen3.8-flash must not drop the
+        requested model from the account catalogue."""
+        data_url = "data:image/png;base64," + _tiny_png_b64()
+
+        def dynamic(handler, model, body):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            chunk = {"id": "chatcmpl-fake", "model": "qwen3.8-flash",
+                     "choices": [{"index": 0, "delta": {"content": "hi"}}]}
+            handler.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            handler.wfile.write(b"data: [DONE]\n\n")
+            handler.wfile.flush()
+
+        self.upstream.dynamic_stream = dynamic
+        status, body, _ = self.post("/v1/responses", {
+            "model": "fake-model",
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "what?"},
+                {"type": "input_image", "image_url": data_url}]}],
+            "stream": True,
+        })
+        self.assertEqual(status, 200)
+        self.assertIn("response.completed", [n for n, _ in self.sse(body)])
+        for acc in self.gateway.pool.accounts:
+            self.assertIn("fake-model", acc.models or ())
+
     def test_stream_reasoning_details_chunk_reaches_client(self):
         script = [
             ("delta", {"reasoning_details": [{"text": "why"}]}),
